@@ -15,6 +15,7 @@ class DacRepository(context: Context) {
         private const val KEY_UNLOCKED_PREFIX = "unlocked_"
         private const val KEY_RESET_PREFIX = "reset_at_"
         private const val KEY_LAST_REPORT = "last_report"
+        private const val KEY_ALLOW_TAKEOVER = "allow_takeover"
     }
 
     var isAutoApplyEnabled: Boolean
@@ -42,6 +43,15 @@ class DacRepository(context: Context) {
         }
         editor.apply()
     }
+
+    /**
+     * Whether the app may take the adapter over from Android's audio driver as a
+     * last resort. Off by default: on some phones audio stays silent afterwards
+     * until the adapter is replugged.
+     */
+    var allowTakeover: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_TAKEOVER, false)
+        set(value) = prefs.edit().putBoolean(KEY_ALLOW_TAKEOVER, value).apply()
 
     /** Plain-text report of the last volume attempt, shown on the About screen. */
     var lastReport: String

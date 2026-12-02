@@ -26,3 +26,15 @@ Java_com_wrick_DacVolumeFix_usb_UsbDevfs_nativeReattachKernelDriver(
     int result = ioctl(fd, USBDEVFS_IOCTL, &command);
     return result < 0 ? -errno : result;
 }
+
+// Last resort: USBDEVFS_RESET, so the kernel re-probes the adapter.
+// (The original app called this through reflection on hidden Android APIs,
+// which recent Android versions block.)
+JNIEXPORT jint JNICALL
+Java_com_wrick_DacVolumeFix_usb_UsbDevfs_nativeResetDevice(
+        JNIEnv *env, jclass clazz, jint fd) {
+    (void) env;
+    (void) clazz;
+    int result = ioctl(fd, USBDEVFS_RESET, 0);
+    return result < 0 ? -errno : result;
+}

@@ -162,10 +162,10 @@ class UsbUnlockService : Service() {
         // to settle before claiming the USB interface for controlTransfer
         delay(200L)
 
-        // Run USB unlock sequence with a strict 3000ms timeout
+        // Run USB unlock sequence with a strict 6000ms timeout
         val result = try {
             withTimeout(6000L) {
-                DacVolumeEngine.unlockDac(usbManager, device, targetVolumeDb)
+                DacVolumeEngine.unlockDac(usbManager, device, targetVolumeDb, repository.allowTakeover)
             }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Unlock operation timed out or failed: ${e.message}", e)

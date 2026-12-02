@@ -37,6 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -212,6 +213,33 @@ fun InfoScreen(
                                 ) {
                                     Text("Copy report")
                                 }
+                            }
+
+                            var allowTakeover by remember { mutableStateOf(DacRepository(context).allowTakeover) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Allow takeover (last resort)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Lets the app take the adapter from Android's audio driver if nothing else works. On some phones audio stays silent afterwards until you replug the adapter.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = allowTakeover,
+                                    onCheckedChange = {
+                                        allowTakeover = it
+                                        DacRepository(context).allowTakeover = it
+                                    }
+                                )
                             }
                         }
                     }

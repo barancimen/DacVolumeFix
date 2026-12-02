@@ -35,12 +35,15 @@ data class UnlockResult(
  * Order of attempts:
  *  1. Interface-addressed SET_CUR without claiming (works when no kernel driver
  *     holds the AudioControl interface).
- *  2. Device-addressed SET_CUR, accepted only if a read-back confirms it.
- *  3. Force-claim the AudioControl interface (this detaches snd-usb-audio),
- *     write, release, then give the interface back to the kernel driver with
- *     USBDEVFS_CONNECT. The adapter is not reset, so the new volume is kept.
- *     Only if that hand-back fails is USBDEVFS_RESET used as a last resort, so
- *     the phone does not stay without audio.
+ *  2. The same SET_CUR addressed to the device, an endpoint or "other". Linux
+ *     usbfs passes these through without the interface being claimed, so the
+ *     kernel audio driver is never disturbed. Confirmed by read-back when the
+ *     adapter supports it; otherwise reported as accepted but unconfirmed.
+ *  3. Only if the user allows takeover: force-claim the AudioControl interface
+ *     (this detaches snd-usb-audio), write, release, and make sure the kernel
+ *     driver is re-attached (USBDEVFS_CONNECT, USB reset as a last resort).
+ *     On some phones snd-usb-audio will not recover from this until the
+ *     adapter is replugged, so it is off by default.
  * Adapters that declare no settable playback volume are left untouched.
  */
 object DacVolumeEngine {
@@ -50,6 +53,19 @@ object DacVolumeEngine {
     private const val REQ_TYPE_GET_INTERFACE = 0xA1 // device->host, class, interface
     private const val REQ_TYPE_SET_DEVICE = 0x20 // host->device, class, device
     private const val REQ_TYPE_GET_DEVICE = 0xA0 // device->host, class, device
+    private const val REQ_TYPE_SET_ENDPOINT = 0x22 // host->device, class, endpoint
+    private const val REQ_TYPE_GET_ENDPOINT = 0xA2
+    private const val REQ_TYPE_SET_OTHER = 0x23 // host->device, class, other
+    private const val REQ_TYPE_GET_OTHER = 0xA3
+
+    /** Recipients Linux usbfs passes through without claiming the interface. */
+    private val NO_TAKEOVER_RECIPIENTS = listOf(
+        Triple("device", REQ_TYPE_SET_DEVICE, REQ_TYPE_GET_DEVICE),
+        Triple("endpoint", REQ_TYPE_SET_ENDPOINT, REQ_TYPE_GET_ENDPOINT),
+        Triple("other", REQ_TYPE_SET_OTHER, REQ_TYPE_GET_OTHER)
+    )
+
+    private const val EBUSY = 16
 
     // UAC1 request codes
     private const val UAC1_SET_CUR = 0x01
@@ -63,7 +79,6 @@ object DacVolumeEngine {
 
     private const val FU_VOLUME_CONTROL = 0x02
     private const val APPLE_VENDOR_ID = 0x05AC
-    private const val USBDEVFS_RESET = 21780 // _IO('U', 20)
 
     private const val TIMEOUT_MS = 500
 
@@ -75,6 +90,7 @@ object DacVolumeEngine {
         val write: VolumeWrite,
         val rangeRaw: Pair<Int, Int>?,
         val sentRaw: Int,
+        val sent: Int,
         val readBackRaw: Int?,
         val ok: Boolean
     )
@@ -90,7 +106,8 @@ object DacVolumeEngine {
     fun unlockDac(
         usbManager: UsbManager,
         device: UsbDevice,
-        targetVolumeDb: Int = 0
+        targetVolumeDb: Int = 0,
+        allowTakeover: Boolean = false
     ): UnlockResult {
         val deviceName = device.productName ?: device.deviceName
         val vid = device.vendorId
@@ -166,22 +183,49 @@ object DacVolumeEngine {
             // ---- Attempt 1: interface-addressed, no claim ---------------------
             run {
                 val outcomes = performWrites(connection, writes, REQ_TYPE_SET_INTERFACE, REQ_TYPE_GET_INTERFACE)
-                report.appendOutcomes("Attempt 1 (direct)", outcomes)
+                report.appendOutcomes("Attempt 1 (interface, no takeover)", outcomes)
                 if (outcomes.isNotEmpty() && outcomes.all { it.ok }) {
                     return applied(outcomes).let { result(true, primaryUnit, "Set to $it dB (direct)", appliedDb = it) }
                 }
             }
 
-            // ---- Attempt 2: device-addressed, accepted only if verified -------
-            run {
-                val outcomes = performWrites(connection, writes, REQ_TYPE_SET_DEVICE, REQ_TYPE_GET_DEVICE, requireReadBack = true)
-                report.appendOutcomes("Attempt 2 (device-addressed)", outcomes)
-                if (outcomes.isNotEmpty() && outcomes.all { it.ok }) {
-                    return applied(outcomes).let { result(true, primaryUnit, "Set to $it dB (device-addressed)", appliedDb = it) }
+            // ---- Attempt 2: other recipients, no takeover ----------------------
+            // Linux lets these through without the interface being claimed, so the
+            // kernel audio driver is never disturbed. Many adapter chips only look
+            // at wValue/wIndex and accept them as if they were interface-addressed.
+            var unverified: Pair<String, List<WriteOutcome>>? = null
+            for ((label, setType, getType) in NO_TAKEOVER_RECIPIENTS) {
+                val outcomes = performWrites(connection, writes, setType, getType)
+                report.appendOutcomes("Attempt 2 ($label, no takeover)", outcomes)
+                val allSent = outcomes.size == writes.size && outcomes.all { it.sent >= 0 }
+                val allVerified = allSent && outcomes.all { it.readBackRaw == it.sentRaw }
+                if (allVerified) {
+                    return applied(outcomes).let {
+                        result(true, primaryUnit, "Set to $it dB ($label-addressed, confirmed)", appliedDb = it)
+                    }
                 }
+                if (allSent && unverified == null) unverified = label to outcomes
             }
 
-            // ---- Attempt 3: claim, write, hand the interface back -------------
+            if (!allowTakeover) {
+                unverified?.let { (label, outcomes) ->
+                    return applied(outcomes).let {
+                        result(
+                            true, primaryUnit,
+                            "Sent $it dB ($label-addressed). The adapter accepted it but can't confirm it: " +
+                                "listen for whether the volume dropped.",
+                            appliedDb = it
+                        )
+                    }
+                }
+                return result(
+                    false, primaryUnit,
+                    "The adapter only accepts the command when the app takes it over from Android's audio driver, " +
+                        "which can leave audio silent until replug. Takeover is off, so nothing was changed."
+                )
+            }
+
+            // ---- Attempt 3 (opt-in): claim, write, hand the interface back -----
             val controlIntf = findInterface(device, writes.first().unit.interfaceNumber)
                 ?: return result(false, primaryUnit, "AudioControl interface not found. Nothing was changed.")
 
@@ -194,10 +238,10 @@ object DacVolumeEngine {
                     AppLogger.w(TAG, "claimInterface(force=true) exception: ${e.message}")
                     false
                 }
-                report.appendLine("Attempt 3: claimed interface ${controlIntf.id}: $claimed")
+                report.appendLine("Attempt 3 (takeover): claimed interface ${controlIntf.id}: $claimed")
                 if (claimed) {
                     outcomes = performWrites(connection, writes, REQ_TYPE_SET_INTERFACE, REQ_TYPE_GET_INTERFACE)
-                    report.appendOutcomes("Attempt 3 (claimed)", outcomes)
+                    report.appendOutcomes("Attempt 3 (takeover)", outcomes)
                 }
             } finally {
                 if (claimed) {
@@ -209,16 +253,25 @@ object DacVolumeEngine {
                 }
             }
 
-            // claimInterface(force=true) may have detached the kernel driver even if
-            // the claim itself failed, so always hand the interface back.
+            // Android's releaseInterface usually re-attaches the kernel driver itself;
+            // if it didn't (or the claim failed half-way), do it here. -EBUSY means a
+            // driver is already bound again, which is fine.
             val reattach = UsbDevfs.reattachKernelDriver(connection.fileDescriptor, controlIntf.id)
-            report.appendLine("Audio driver hand-back (USBDEVFS_CONNECT): ${reattach ?: "helper unavailable"}")
+            val reattached = reattach != null && (reattach >= 0 || reattach == -EBUSY)
+            report.appendLine(
+                "Audio driver hand-back: " + when {
+                    reattach == null -> "helper unavailable"
+                    reattach == -EBUSY -> "already re-attached by Android"
+                    reattach >= 0 -> "re-attached"
+                    else -> "failed ($reattach)"
+                }
+            )
 
             var resetIssued = false
-            if (reattach == null || reattach < 0) {
+            if (!reattached) {
                 // Last resort so the phone doesn't stay without audio. A reset makes
                 // the adapter re-enumerate and usually reverts its volume.
-                resetIssued = resetUsbDevice(connection.fileDescriptor)
+                resetIssued = UsbDevfs.resetDevice(connection.fileDescriptor) == 0
                 report.appendLine("Fallback USB reset issued: $resetIssued")
             }
 
@@ -226,7 +279,12 @@ object DacVolumeEngine {
             return when {
                 wroteAll && !resetIssued ->
                     applied(outcomes).let {
-                        result(true, primaryUnit, "Set to $it dB (driver handed back; restart playback if silent)", appliedDb = it)
+                        result(
+                            true, primaryUnit,
+                            "Set to $it dB via takeover. If audio is silent now, replug the adapter " +
+                                "(this resets its volume) and turn takeover off.",
+                            appliedDb = it
+                        )
                     }
                 wroteAll && resetIssued ->
                     result(false, primaryUnit, "Volume was written, but the adapter had to be reset, which usually undoes it.", reset = true)
@@ -301,7 +359,7 @@ object DacVolumeEngine {
             )
             val readBack = if (sent >= 0) readCurrent(connection, w, getType) else null
             val ok = sent >= 0 && (!requireReadBack || readBack == raw)
-            outcomes.add(WriteOutcome(w, range, raw, readBack, ok))
+            outcomes.add(WriteOutcome(w, range, raw, sent, readBack, ok))
             AppLogger.d(TAG, "write $w raw=$raw sent=$sent readBack=$readBack ok=$ok")
             if (!ok) break
         }
@@ -358,29 +416,6 @@ object DacVolumeEngine {
             it.id == number && it.alternateSetting == 0
         } ?: findAudioControlInterface(device)
 
-    /**
-     * Last resort: USBDEVFS_RESET makes the kernel re-probe the adapter so audio
-     * comes back. Uses android.system.Os.ioctlInt through reflection, as before.
-     */
-    private fun resetUsbDevice(fdInt: Int): Boolean {
-        return try {
-            val fdObj = java.io.FileDescriptor()
-            val descField = java.io.FileDescriptor::class.java.getDeclaredField("descriptor")
-            descField.isAccessible = true
-            descField.setInt(fdObj, fdInt)
-            val osClass = Class.forName("android.system.Os")
-            val ioctlMethod = osClass.getMethod(
-                "ioctlInt",
-                java.io.FileDescriptor::class.java,
-                Int::class.javaPrimitiveType
-            )
-            (ioctlMethod.invoke(null, fdObj, USBDEVFS_RESET) as Int) == 0
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "USBDEVFS_RESET failed: ${e.message}", e)
-            false
-        }
-    }
-
     private fun rawToBytes(raw: Int): ByteArray =
         byteArrayOf((raw and 0xFF).toByte(), ((raw shr 8) and 0xFF).toByte())
 
@@ -401,9 +436,14 @@ object DacVolumeEngine {
             val ch = if (o.write.channel == 0) "master" else "ch${o.write.channel}"
             val range = o.rangeRaw?.let { "%.1f..%.1f dB".format(it.first / 256.0, it.second / 256.0) } ?: "range unknown"
             val back = o.readBackRaw?.let { "%.1f dB".format(it / 256.0) } ?: "no read-back"
+            val status = when {
+                o.sent < 0 -> "rejected"
+                o.readBackRaw == o.sentRaw -> "OK, confirmed"
+                else -> "accepted"
+            }
             appendLine(
                 "$label: unit ${o.write.unit.unitId} $ch -> %.1f dB [%s], read-back %s: %s"
-                    .format(o.sentRaw / 256.0, range, back, if (o.ok) "OK" else "rejected")
+                    .format(o.sentRaw / 256.0, range, back, status)
             )
         }
     }

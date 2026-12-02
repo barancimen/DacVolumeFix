@@ -19,6 +19,20 @@ object UsbDevfs {
     @JvmStatic
     private external fun nativeReattachKernelDriver(fd: Int, interfaceNumber: Int): Int
 
+    @JvmStatic
+    private external fun nativeResetDevice(fd: Int): Int
+
+    /** USBDEVFS_RESET. Returns 0 on success, -errno on failure, or null if unavailable. */
+    fun resetDevice(fd: Int): Int? {
+        if (!loaded) return null
+        return try {
+            nativeResetDevice(fd)
+        } catch (t: Throwable) {
+            AppLogger.e(TAG, "resetDevice failed: ${t.message}", t)
+            null
+        }
+    }
+
     /**
      * Gives the interface back to the kernel audio driver.
      * Returns the ioctl result (>= 0 on success, -errno on failure), or null if
