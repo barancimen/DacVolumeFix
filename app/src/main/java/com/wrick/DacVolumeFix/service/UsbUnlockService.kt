@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import com.wrick.DacVolumeFix.R
 import com.wrick.DacVolumeFix.data.DacRepository
 import com.wrick.DacVolumeFix.usb.DacVolumeEngine
+import com.wrick.DacVolumeFix.usb.PlugStability
 import com.wrick.DacVolumeFix.usb.UnlockResult
 import com.wrick.DacVolumeFix.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,8 @@ import android.media.AudioManager
 class UsbUnlockService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val activeRuns = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var latestStartId = 0
     private lateinit var repository: DacRepository
     private lateinit var notificationManager: NotificationManager
 
@@ -47,21 +50,24 @@ class UsbUnlockService : Service() {
         const val EXTRA_TARGET_DB = "extra_target_db"
         private const val RESET_GUARD_MS = 15_000L
 
-        // How long to wait for Android to finish setting up the adapter as an
-        // audio output after it is plugged in, and how long to let it settle.
-        private const val AUDIO_READY_TIMEOUT_MS = 10_000L
-        private const val AUDIO_SETTLE_MS = 1_500L
+        // After a plug-in, the adapter must stay connected as the same USB device,
+        // and Android must list it as an audio output, for this long before the
+        // app sends anything. Some phones cut the adapter's power right after
+        // plug-in (a USB-C power "hard reset") and it reconnects as a new device;
+        // the clock restarts every time that happens.
+        private const val PLUG_STABLE_MS = 5_000L
+        private const val PLUG_WAIT_MAX_MS = 25_000L
+
+        // For a manual Apply: how long to wait for Android's audio output.
+        private const val MANUAL_AUDIO_WAIT_MS = 3_000L
 
         // Only one volume attempt may talk to an adapter at a time.
         private val unlockMutex = Mutex()
 
-        // Debounce tracking: minimum 1000ms gap between events for the same VID/PID
-        @Volatile
-        private var lastVid = -1
-        @Volatile
-        private var lastPid = -1
-        @Volatile
-        private var lastUnlockTimeMs = 0L
+        // Only one plug-in run at a time: it always targets the adapter as it is
+        // at the moment of sending, so further plug-in events while it waits
+        // (e.g. the adapter reconnecting) need no run of their own.
+        private val autoRunActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun startForDevice(context: Context, device: UsbDevice?, targetDb: Int? = null) {
             val intent = Intent(context, UsbUnlockService::class.java).apply {
@@ -115,54 +121,65 @@ class UsbUnlockService : Service() {
             startForeground(ONGOING_NOTIFICATION_ID, initialNotification)
         }
 
-        // Maximum lifetime (includes waiting for Android's audio setup):
+        val automatic = intent?.hasExtra(EXTRA_TARGET_DB) != true
+        val ownsAutoRun = automatic && autoRunActive.compareAndSet(false, true)
+        latestStartId = startId
+        activeRuns.incrementAndGet()
+
+        // Maximum lifetime (includes waiting for the adapter to settle):
         // try/finally ALWAYS calls stopForeground + stopSelf
         serviceScope.launch {
             try {
-                withTimeout(20_000L) {
-                    unlockMutex.withLock {
-                        handleUnlock(usbManager, device, intent)
+                if (automatic && !ownsAutoRun) {
+                    AppLogger.i(TAG, "Plug-in run already waiting; it will use the reconnected adapter.")
+                } else {
+                    withTimeout(PLUG_WAIT_MAX_MS + 15_000L) {
+                        unlockMutex.withLock {
+                            handleUnlock(usbManager, device, intent, automatic)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Unlock operation timed out or failed: ${e.message}", e)
             } finally {
-                AppLogger.i(TAG, "Terminating foreground service: stopForeground + stopSelf")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    stopForeground(true)
+                if (ownsAutoRun) autoRunActive.set(false)
+                // Stop only when no other run is still going: stopping the service
+                // would cancel a plug-in run that is still waiting for the adapter.
+                if (activeRuns.decrementAndGet() == 0) {
+                    AppLogger.i(TAG, "Terminating foreground service: stopForeground + stopSelf")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                    // Only stops if no newer start arrived in the meantime.
+                    stopSelf(latestStartId)
                 }
-                stopSelf(startId)
             }
         }
 
         return START_NOT_STICKY
     }
 
-    private suspend fun handleUnlock(usbManager: UsbManager, device: UsbDevice?, intent: Intent?) {
-        if (device == null) {
+    private suspend fun handleUnlock(
+        usbManager: UsbManager,
+        requestedDevice: UsbDevice?,
+        intent: Intent?,
+        automatic: Boolean
+    ) {
+        if (requestedDevice == null) {
             AppLogger.w(TAG, "No target USB audio device available for unlock.")
             return
         }
+        val vid = requestedDevice.vendorId
+        val pid = requestedDevice.productId
 
-        // Debounce repeated plug-in events for the same adapter (runs under unlockMutex,
-        // so the check and update can't interleave with another attempt).
-        val automatic = intent?.hasExtra(EXTRA_TARGET_DB) != true
         val now = System.currentTimeMillis()
-        val debounceMs = if (automatic) 5000L else 1000L
-        if (device.vendorId == lastVid && device.productId == lastPid && (now - lastUnlockTimeMs) < debounceMs) {
-            AppLogger.i(TAG, "Debounce: Skipping duplicate unlock for VID: ${device.vendorId}, PID: ${device.productId}")
-            return
-        }
-        lastVid = device.vendorId
-        lastPid = device.productId
-        lastUnlockTimeMs = now
 
         // Loop guard: if the last attempt had to reset the adapter, the reset itself
         // re-plugs it and fires USB_DEVICE_ATTACHED again. Don't run again right away.
-        val sinceReset = now - repository.getLastResetTime(device.vendorId, device.productId)
+        val sinceReset = now - repository.getLastResetTime(vid, pid)
         if (automatic && sinceReset in 0 until RESET_GUARD_MS) {
             AppLogger.i(TAG, "Skipping auto-apply: adapter was reset ${sinceReset}ms ago")
             return
@@ -172,29 +189,44 @@ class UsbUnlockService : Service() {
         val targetVolumeDb = if (specifiedDb != null && specifiedDb != Integer.MIN_VALUE) {
             specifiedDb
         } else {
-            repository.getTargetVolume(device.vendorId, device.productId)
+            repository.getTargetVolume(vid, pid)
         }
 
-        // Wait until Android has finished setting the adapter up as an audio output
-        // before sending anything. Right after plug-in, the kernel audio driver and
-        // Android's audio service are still configuring the adapter over the same
-        // control channel; requests sent then can wedge a cheap adapter's firmware
-        // (which hangs Android's audio service), or let the app grab the adapter's
-        // control interface before the audio driver binds to it.
-        if (!waitForUsbAudioOutput(AUDIO_READY_TIMEOUT_MS)) {
-            val msg = "Android hasn't set the adapter up as an audio output yet, so nothing was sent. Tap Apply once audio plays."
+        // Never use the UsbDevice from the plug-in event directly: if the adapter
+        // reconnected since, that object refers to a device that no longer exists.
+        // Look it up fresh, and on plug-in wait until it has been stable for a while.
+        val device: UsbDevice = if (automatic) {
+            waitForStableAdapter(usbManager, vid, pid) ?: run {
+                val msg = "The adapter didn't stay connected long enough after plug-in, so nothing was sent. Tap Apply once audio plays."
+                AppLogger.w(TAG, msg)
+                repository.lastReport = msg
+                return
+            }
+        } else {
+            val current = findAdapter(usbManager, vid, pid)
+            if (current == null || !waitForUsbAudioOutput(MANUAL_AUDIO_WAIT_MS)) {
+                val msg = "The adapter isn't connected as an audio output right now, so nothing was sent."
+                AppLogger.w(TAG, msg)
+                repository.lastReport = msg
+                return
+            }
+            current
+        }
+
+        // Last check right before sending: still the same connection?
+        if (findAdapter(usbManager, vid, pid)?.deviceName != device.deviceName) {
+            val msg = "The adapter reconnected just before sending, so nothing was sent."
             AppLogger.w(TAG, msg)
             repository.lastReport = msg
             return
         }
-        if (automatic) delay(AUDIO_SETTLE_MS)
 
-        // Run USB unlock sequence with a strict 6000ms timeout
+        // Run USB unlock sequence with a strict 6000ms timeout (on the fresh device)
         val result = try {
             withTimeout(6000L) {
                 DacVolumeEngine.unlockDac(
                     usbManager, device, targetVolumeDb, repository.allowTakeover,
-                    preferredMethod = repository.getWorkingMethod(device.vendorId, device.productId)
+                    preferredMethod = repository.getWorkingMethod(vid, pid)
                 )
             }
         } catch (e: Exception) {
@@ -270,15 +302,44 @@ class UsbUnlockService : Service() {
         AppLogger.i(TAG, "Unlock outcome: ${result.message}")
     }
 
+    /** The currently connected USB device with this VID/PID that has an audio interface. */
+    private fun findAdapter(usbManager: UsbManager, vid: Int, pid: Int): UsbDevice? =
+        usbManager.deviceList.values.firstOrNull { d ->
+            d.vendorId == vid && d.productId == pid &&
+                (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_AUDIO }
+        }
+
+    private fun hasUsbAudioOutput(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+        }
+    }
+
+    /**
+     * Waits until the adapter has stayed connected as the same USB device
+     * (same /dev/bus/usb path, which changes on every reconnect) and Android has
+     * listed a USB audio output, both continuously for PLUG_STABLE_MS.
+     * Returns that device, or null if that doesn't happen within PLUG_WAIT_MAX_MS.
+     */
+    private suspend fun waitForStableAdapter(usbManager: UsbManager, vid: Int, pid: Int): UsbDevice? {
+        val id = PlugStability.waitForStable(
+            stableMs = PLUG_STABLE_MS,
+            maxMs = PLUG_WAIT_MAX_MS,
+            pollMs = 250L,
+            now = { System.currentTimeMillis() },
+            sleep = { delay(it) },
+            currentConnection = { findAdapter(usbManager, vid, pid)?.deviceName },
+            isReady = { hasUsbAudioOutput() }
+        ) ?: return null
+        return findAdapter(usbManager, vid, pid)?.takeIf { it.deviceName == id }
+    }
+
     /** True once Android lists a USB audio output, i.e. the adapter is set up. */
     private suspend fun waitForUsbAudioOutput(timeoutMs: Long): Boolean {
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            val ready = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-                it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE
-            }
-            if (ready) return true
+            if (hasUsbAudioOutput()) return true
             if (System.currentTimeMillis() >= deadline) return false
             delay(250L)
         }
