@@ -41,6 +41,7 @@ class UsbUnlockService : Service() {
         const val ACTION_UNLOCK = "com.wrick.DacVolumeFix.ACTION_UNLOCK"
         const val ACTION_UNLOCK_COMPLETED = "com.wrick.DacVolumeFix.ACTION_UNLOCK_COMPLETED"
         const val EXTRA_TARGET_DB = "extra_target_db"
+        private const val RESET_GUARD_MS = 15_000L
 
         // Debounce tracking: minimum 1000ms gap between events for the same VID/PID
         @Volatile
@@ -102,10 +103,10 @@ class UsbUnlockService : Service() {
             startForeground(ONGOING_NOTIFICATION_ID, initialNotification)
         }
 
-        // Strict 3-second maximum lifetime: try/finally ALWAYS calls stopForeground + stopSelf
+        // Strict 6-second maximum lifetime: try/finally ALWAYS calls stopForeground + stopSelf
         serviceScope.launch {
             try {
-                withTimeout(3000L) {
+                withTimeout(6000L) {
                     handleUnlock(usbManager, device, intent)
                 }
             } catch (e: Exception) {
@@ -141,6 +142,15 @@ class UsbUnlockService : Service() {
         lastPid = device.productId
         lastUnlockTimeMs = now
 
+        // Loop guard: if the last attempt had to reset the adapter, the reset itself
+        // re-plugs it and fires USB_DEVICE_ATTACHED again. Don't run again right away.
+        val automatic = intent?.hasExtra(EXTRA_TARGET_DB) != true
+        val sinceReset = now - repository.getLastResetTime(device.vendorId, device.productId)
+        if (automatic && sinceReset in 0 until RESET_GUARD_MS) {
+            AppLogger.i(TAG, "Skipping auto-apply: adapter was reset ${sinceReset}ms ago")
+            return
+        }
+
         val specifiedDb = intent?.getIntExtra(EXTRA_TARGET_DB, Integer.MIN_VALUE)
         val targetVolumeDb = if (specifiedDb != null && specifiedDb != Integer.MIN_VALUE) {
             specifiedDb
@@ -154,7 +164,7 @@ class UsbUnlockService : Service() {
 
         // Run USB unlock sequence with a strict 3000ms timeout
         val result = try {
-            withTimeout(3000L) {
+            withTimeout(6000L) {
                 DacVolumeEngine.unlockDac(usbManager, device, targetVolumeDb)
             }
         } catch (e: Exception) {
@@ -166,8 +176,13 @@ class UsbUnlockService : Service() {
                 productId = device.productId,
                 appliedVolumeDb = targetVolumeDb,
                 featureUnitId = null,
-                message = "Timed out after 3000ms: ${e.message}"
+                message = "Timed out after 6000ms: ${e.message}"
             )
+        }
+
+        repository.lastReport = result.report.ifBlank { result.message }
+        if (result.resetIssued) {
+            repository.setLastResetTime(device.vendorId, device.productId, System.currentTimeMillis())
         }
 
         if (result.success) {
@@ -231,7 +246,8 @@ class UsbUnlockService : Service() {
                 }
             }
         }
-        return devices.firstOrNull()
+        // Never fall back to a non-audio USB device.
+        return null
     }
 
     private fun createNotificationChannel() {

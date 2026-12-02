@@ -13,6 +13,8 @@ class DacRepository(context: Context) {
         private const val KEY_AUDIO_PERMISSION_PROMPTED = "audio_permission_prompted"
         private const val KEY_VOL_PREFIX = "vol_"
         private const val KEY_UNLOCKED_PREFIX = "unlocked_"
+        private const val KEY_RESET_PREFIX = "reset_at_"
+        private const val KEY_LAST_REPORT = "last_report"
     }
 
     var isAutoApplyEnabled: Boolean
@@ -39,6 +41,19 @@ class DacRepository(context: Context) {
             }
         }
         editor.apply()
+    }
+
+    /** Plain-text report of the last volume attempt, shown on the About screen. */
+    var lastReport: String
+        get() = prefs.getString(KEY_LAST_REPORT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_LAST_REPORT, value).apply()
+
+    /** When the fallback USB reset was last used on this adapter, to avoid re-run loops. */
+    fun getLastResetTime(vendorId: Int, productId: Int): Long =
+        prefs.getLong("${KEY_RESET_PREFIX}${vendorId}_${productId}", 0L)
+
+    fun setLastResetTime(vendorId: Int, productId: Int, timeMs: Long) {
+        prefs.edit().putLong("${KEY_RESET_PREFIX}${vendorId}_${productId}", timeMs).apply()
     }
 
     fun getTargetVolume(vendorId: Int, productId: Int): Int {

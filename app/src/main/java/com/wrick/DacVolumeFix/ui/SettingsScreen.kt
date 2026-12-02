@@ -1,7 +1,13 @@
 package com.wrick.DacVolumeFix.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.text.font.FontFamily
+import com.wrick.DacVolumeFix.data.DacRepository
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -166,6 +172,51 @@ fun InfoScreen(
                     }
                 }
 
+                // Card: report of the last volume attempt on the connected adapter
+                item {
+                    val report = remember { DacRepository(context).lastReport }
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Last DAC Report",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            SelectionContainer {
+                                Text(
+                                    text = report.ifBlank { "No report yet. Connect your adapter and tap Apply." },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (report.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("DAC report", report))
+                                    },
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text("Copy report")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Card 2: Architecture & Active Playback
                 item {
                     Card(
@@ -202,7 +253,7 @@ fun InfoScreen(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "• Why It Happens: Writing to the DAC's hardware volume register requires claiming the USB control endpoint, which resets the USB bus. This hardware reset breaks the active Isochronous audio streaming pipeline (snd-usb-audio), causing Android's AudioFlinger to stall into silence.\n\n• Solution: Unlock the DAC before starting playback (or use Auto-apply). If you adjust volume while music is playing, simply pause and resume playback to re-route the stream cleanly.",
+                                text = "• Why It Happens: On most phones the kernel audio driver (snd-usb-audio) owns the DAC's control interface. To write the volume register the app briefly takes that interface over and then hands it back, which interrupts an active audio stream and can leave Android's AudioFlinger stalled in silence.\n\n• Solution: Unlock the DAC before starting playback (or use Auto-apply). If you adjust volume while music is playing, simply pause and resume playback to re-route the stream cleanly.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
