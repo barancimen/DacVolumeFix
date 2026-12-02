@@ -18,7 +18,9 @@ data class UnlockResult(
     /** Plain-text account of what the adapter exposes and what was sent. */
     val report: String = "",
     /** True if the fallback USB reset was used (the adapter re-enumerates). */
-    val resetIssued: Boolean = false
+    val resetIssued: Boolean = false,
+    /** Which addressing worked ("interface", "device", "other", "takeover"), to reuse next time. */
+    val method: String? = null
 )
 
 /**
@@ -53,15 +55,14 @@ object DacVolumeEngine {
     private const val REQ_TYPE_GET_INTERFACE = 0xA1 // device->host, class, interface
     private const val REQ_TYPE_SET_DEVICE = 0x20 // host->device, class, device
     private const val REQ_TYPE_GET_DEVICE = 0xA0 // device->host, class, device
-    private const val REQ_TYPE_SET_ENDPOINT = 0x22 // host->device, class, endpoint
-    private const val REQ_TYPE_GET_ENDPOINT = 0xA2
     private const val REQ_TYPE_SET_OTHER = 0x23 // host->device, class, other
     private const val REQ_TYPE_GET_OTHER = 0xA3
 
     /** Recipients Linux usbfs passes through without claiming the interface. */
     private val NO_TAKEOVER_RECIPIENTS = listOf(
+        // (Endpoint-addressed requests are left out: with an AudioControl wIndex
+        // the kernel rejects them locally, so they never reach the adapter.)
         Triple("device", REQ_TYPE_SET_DEVICE, REQ_TYPE_GET_DEVICE),
-        Triple("endpoint", REQ_TYPE_SET_ENDPOINT, REQ_TYPE_GET_ENDPOINT),
         Triple("other", REQ_TYPE_SET_OTHER, REQ_TYPE_GET_OTHER)
     )
 
@@ -107,7 +108,8 @@ object DacVolumeEngine {
         usbManager: UsbManager,
         device: UsbDevice,
         targetVolumeDb: Int = 0,
-        allowTakeover: Boolean = false
+        allowTakeover: Boolean = false,
+        preferredMethod: String? = null
     ): UnlockResult {
         val deviceName = device.productName ?: device.deviceName
         val vid = device.vendorId
@@ -121,10 +123,11 @@ object DacVolumeEngine {
             unitId: Int?,
             message: String,
             reset: Boolean = false,
-            appliedDb: Int = targetVolumeDb
+            appliedDb: Int = targetVolumeDb,
+            method: String? = null
         ): UnlockResult {
             report.appendLine("Result: $message")
-            return UnlockResult(success, deviceName, vid, pid, appliedDb, unitId, message, report.toString().trim(), reset)
+            return UnlockResult(success, deviceName, vid, pid, appliedDb, unitId, message, report.toString().trim(), reset, method)
         }
 
         // dB actually applied on the main channel (after clamping to the adapter's range)
@@ -180,12 +183,24 @@ object DacVolumeEngine {
             val writes = planWrites(candidates, targetVolumeDb)
             val primaryUnit = writes.first().unit.unitId
 
+            // ---- Known adapter: use only what worked last time -----------------
+            // Keeps the number of requests sent to the adapter to a minimum.
+            NO_TAKEOVER_RECIPIENTS.firstOrNull { it.first == preferredMethod }?.let { (label, setType, getType) ->
+                val outcomes = performWrites(connection, writes, setType, getType)
+                report.appendOutcomes("Remembered method ($label)", outcomes)
+                if (outcomes.size == writes.size && outcomes.all { it.sent >= 0 }) {
+                    return applied(outcomes).let {
+                        result(true, primaryUnit, "Set to $it dB ($label-addressed, remembered)", appliedDb = it, method = label)
+                    }
+                }
+            }
+
             // ---- Attempt 1: interface-addressed, no claim ---------------------
             run {
                 val outcomes = performWrites(connection, writes, REQ_TYPE_SET_INTERFACE, REQ_TYPE_GET_INTERFACE)
                 report.appendOutcomes("Attempt 1 (interface, no takeover)", outcomes)
                 if (outcomes.isNotEmpty() && outcomes.all { it.ok }) {
-                    return applied(outcomes).let { result(true, primaryUnit, "Set to $it dB (direct)", appliedDb = it) }
+                    return applied(outcomes).let { result(true, primaryUnit, "Set to $it dB (direct)", appliedDb = it, method = "interface") }
                 }
             }
 
@@ -201,7 +216,7 @@ object DacVolumeEngine {
                 val allVerified = allSent && outcomes.all { it.readBackRaw == it.sentRaw }
                 if (allVerified) {
                     return applied(outcomes).let {
-                        result(true, primaryUnit, "Set to $it dB ($label-addressed, confirmed)", appliedDb = it)
+                        result(true, primaryUnit, "Set to $it dB ($label-addressed, confirmed)", appliedDb = it, method = label)
                     }
                 }
                 if (allSent && unverified == null) unverified = label to outcomes
@@ -214,7 +229,8 @@ object DacVolumeEngine {
                             true, primaryUnit,
                             "Sent $it dB ($label-addressed). The adapter accepted it but can't confirm it: " +
                                 "listen for whether the volume dropped.",
-                            appliedDb = it
+                            appliedDb = it,
+                            method = label
                         )
                     }
                 }

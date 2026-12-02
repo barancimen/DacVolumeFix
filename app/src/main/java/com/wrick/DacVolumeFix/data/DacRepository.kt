@@ -16,6 +16,7 @@ class DacRepository(context: Context) {
         private const val KEY_RESET_PREFIX = "reset_at_"
         private const val KEY_LAST_REPORT = "last_report"
         private const val KEY_ALLOW_TAKEOVER = "allow_takeover"
+        private const val KEY_METHOD_PREFIX = "method_"
     }
 
     var isAutoApplyEnabled: Boolean
@@ -64,6 +65,14 @@ class DacRepository(context: Context) {
 
     fun setLastResetTime(vendorId: Int, productId: Int, timeMs: Long) {
         prefs.edit().putLong("${KEY_RESET_PREFIX}${vendorId}_${productId}", timeMs).apply()
+    }
+
+    /** Addressing that last worked for this adapter (see UnlockResult.method). */
+    fun getWorkingMethod(vendorId: Int, productId: Int): String? =
+        prefs.getString("${KEY_METHOD_PREFIX}${vendorId}_${productId}", null)
+
+    fun setWorkingMethod(vendorId: Int, productId: Int, method: String?) {
+        prefs.edit().putString("${KEY_METHOD_PREFIX}${vendorId}_${productId}", method).apply()
     }
 
     fun getTargetVolume(vendorId: Int, productId: Int): Int {
