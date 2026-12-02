@@ -55,14 +55,19 @@ object DacVolumeEngine {
     private const val REQ_TYPE_GET_INTERFACE = 0xA1 // device->host, class, interface
     private const val REQ_TYPE_SET_DEVICE = 0x20 // host->device, class, device
     private const val REQ_TYPE_GET_DEVICE = 0xA0 // device->host, class, device
+    private const val REQ_TYPE_SET_ENDPOINT = 0x22 // host->device, class, endpoint
+    private const val REQ_TYPE_GET_ENDPOINT = 0xA2
     private const val REQ_TYPE_SET_OTHER = 0x23 // host->device, class, other
     private const val REQ_TYPE_GET_OTHER = 0xA3
 
     /** Recipients Linux usbfs passes through without claiming the interface. */
     private val NO_TAKEOVER_RECIPIENTS = listOf(
-        // (Endpoint-addressed requests are left out: with an AudioControl wIndex
-        // the kernel rejects them locally, so they never reach the adapter.)
+        // Endpoint-addressed requests stay in: on the Galaxy A56 + Juo JDCFA35
+        // they are the only no-takeover form the adapter accepts. (With the
+        // AudioControl interface 0 in wIndex's low byte, usbfs treats them as
+        // addressed to endpoint 0 and lets them through without a claim.)
         Triple("device", REQ_TYPE_SET_DEVICE, REQ_TYPE_GET_DEVICE),
+        Triple("endpoint", REQ_TYPE_SET_ENDPOINT, REQ_TYPE_GET_ENDPOINT),
         Triple("other", REQ_TYPE_SET_OTHER, REQ_TYPE_GET_OTHER)
     )
 

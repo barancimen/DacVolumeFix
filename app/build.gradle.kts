@@ -10,8 +10,8 @@ android {
         applicationId = "com.wrick.DacVolumeFix"
         minSdk = 28
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5.0-generic-dac"
+        versionCode = 7
+        versionName = "1.5.1-generic-dac"
     }
 
     buildTypes {
