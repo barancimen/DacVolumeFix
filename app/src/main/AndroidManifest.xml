@@ -3,8 +3,6 @@
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
@@ -48,10 +46,9 @@
         </activity>
 
 
-        <!-- Foreground Service that executes the USB controlTransfer volume unlock -->
+        <!-- Ordinary (not foreground) service that sends the USB volume command; see UsbUnlockService.startForDevice -->
         <service
             android:name=".service.UsbUnlockService"
-            android:foregroundServiceType="connectedDevice"
             android:exported="false" />
 
     </application>

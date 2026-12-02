@@ -1,12 +1,10 @@
 package com.wrick.DacVolumeFix.service
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -69,16 +67,36 @@ class UsbUnlockService : Service() {
         // (e.g. the adapter reconnecting) need no run of their own.
         private val autoRunActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        fun startForDevice(context: Context, device: UsbDevice?, targetDb: Int? = null) {
+        /**
+         * Starts the service as an ordinary (not foreground) service.
+         *
+         * It must not be a foreground service: on Android 14+ declaring the
+         * "connectedDevice" foreground type makes ActivityManager check USB
+         * permission by calling UsbManager.getDeviceList() while holding its
+         * global lock. Right after plug-in, Android's USB service is holding its
+         * own lock while waiting for the audio service, which in turn waits for
+         * ActivityManager's lock: a three-way deadlock that froze system_server
+         * until the watchdog rebooted the phone (Galaxy A56, Android 16).
+         *
+         * Callers are a visible activity (the plug-in trampoline, MainActivity)
+         * or the app's own UI, so the app is in the foreground and an ordinary
+         * service may be started; Android lets it finish its short job after.
+         */
+        fun startForDevice(context: Context, device: UsbDevice?, targetDb: Int? = null): Boolean {
             val intent = Intent(context, UsbUnlockService::class.java).apply {
                 action = ACTION_UNLOCK
                 device?.let { putExtra(UsbManager.EXTRA_DEVICE, it) }
                 targetDb?.let { putExtra(EXTRA_TARGET_DB, it) }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
+            return try {
                 context.startService(intent)
+                true
+            } catch (e: IllegalStateException) {
+                // Android refuses to start services for apps in the background.
+                val msg = "Android didn't let the app run in the background just now, so nothing was sent. Tap Apply once audio plays."
+                AppLogger.w(TAG, "$msg (${e.message})")
+                DacRepository(context).lastReport = msg
+                false
             }
         }
     }
@@ -102,32 +120,13 @@ class UsbUnlockService : Service() {
             intent?.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
         } ?: findConnectedAudioDevice(usbManager)
 
-        val deviceName = device?.productName?.takeIf { it.isNotBlank() } ?: "Apple USB-C Adapter"
-
-        // Single notification: Starts as "Unlocking [DAC Name]..."
-        val initialNotification = buildOngoingNotification("Unlocking $deviceName...")
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(
-                    ONGOING_NOTIFICATION_ID,
-                    initialNotification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                )
-            } else {
-                startForeground(ONGOING_NOTIFICATION_ID, initialNotification)
-            }
-        } else {
-            startForeground(ONGOING_NOTIFICATION_ID, initialNotification)
-        }
-
         val automatic = intent?.hasExtra(EXTRA_TARGET_DB) != true
         val ownsAutoRun = automatic && autoRunActive.compareAndSet(false, true)
         latestStartId = startId
         activeRuns.incrementAndGet()
 
         // Maximum lifetime (includes waiting for the adapter to settle):
-        // try/finally ALWAYS calls stopForeground + stopSelf
+        // try/finally always stops the service once no run is left
         serviceScope.launch {
             try {
                 if (automatic && !ownsAutoRun) {
@@ -146,13 +145,7 @@ class UsbUnlockService : Service() {
                 // Stop only when no other run is still going: stopping the service
                 // would cancel a plug-in run that is still waiting for the adapter.
                 if (activeRuns.decrementAndGet() == 0) {
-                    AppLogger.i(TAG, "Terminating foreground service: stopForeground + stopSelf")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        stopForeground(true)
-                    }
+                    AppLogger.i(TAG, "All runs finished: stopSelf")
                     // Only stops if no newer start arrived in the meantime.
                     stopSelf(latestStartId)
                 }
@@ -372,16 +365,6 @@ class UsbUnlockService : Service() {
             }
             notificationManager.createNotificationChannel(channel)
         }
-    }
-
-    private fun buildOngoingNotification(contentText: String): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("DacVolumeFix")
-            .setContentText(contentText)
-            .setSmallIcon(R.drawable.ic_notification_dac)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setOngoing(true)
-            .build()
     }
 
     override fun onDestroy() {
