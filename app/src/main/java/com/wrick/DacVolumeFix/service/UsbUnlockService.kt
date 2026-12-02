@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -41,6 +42,7 @@ class UsbUnlockService : Service() {
         private const val TAG = "UsbUnlockService"
         const val CHANNEL_ID = "dac_volume_unlock_channel"
         const val ONGOING_NOTIFICATION_ID = 1001
+        private const val EXTRA_FOREGROUND = "extra_foreground"
         const val COMPLETED_NOTIFICATION_ID = 1002
 
         const val ACTION_UNLOCK = "com.wrick.DacVolumeFix.ACTION_UNLOCK"
@@ -68,25 +70,39 @@ class UsbUnlockService : Service() {
         private val autoRunActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /**
-         * Starts the service as an ordinary (not foreground) service.
+         * Starts the service.
          *
-         * It must not be a foreground service: on Android 14+ declaring the
-         * "connectedDevice" foreground type makes ActivityManager check USB
-         * permission by calling UsbManager.getDeviceList() while holding its
-         * global lock. Right after plug-in, Android's USB service is holding its
-         * own lock while waiting for the audio service, which in turn waits for
-         * ActivityManager's lock: a three-way deadlock that froze system_server
-         * until the watchdog rebooted the phone (Galaxy A56, Android 16).
+         * Android 14+: as a foreground service of type "shortService". It must be
+         * a foreground service, or Samsung's background freezer (Freecess) can
+         * freeze the app during its post-plug-in wait, so the volume is never sent
+         * (seen on a Galaxy A56: "FreecessController: FZ ... reason: Bg").
+         * It must NOT be of type "connectedDevice": that type makes ActivityManager
+         * check USB permission by calling UsbManager.getDeviceList() while holding
+         * its global lock, which right after plug-in deadlocks with Android's USB
+         * and audio services until the watchdog restarts the system. The
+         * "shortService" type has no permission check, and the job (well under a
+         * minute) fits its 3-minute limit.
+         *
+         * Older Android versions: an ordinary service, as before.
          *
          * Callers are a visible activity (the plug-in trampoline, MainActivity)
-         * or the app's own UI, so the app is in the foreground and an ordinary
-         * service may be started; Android lets it finish its short job after.
+         * or the app's own UI, so the app is in the foreground when it starts.
          */
         fun startForDevice(context: Context, device: UsbDevice?, targetDb: Int? = null): Boolean {
             val intent = Intent(context, UsbUnlockService::class.java).apply {
                 action = ACTION_UNLOCK
                 device?.let { putExtra(UsbManager.EXTRA_DEVICE, it) }
                 targetDb?.let { putExtra(EXTRA_TARGET_DB, it) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    context.startForegroundService(intent.putExtra(EXTRA_FOREGROUND, true))
+                    return true
+                } catch (e: IllegalStateException) {
+                    // Includes ForegroundServiceStartNotAllowedException; fall back below.
+                    AppLogger.w(TAG, "Foreground start refused, trying an ordinary start: ${e.message}")
+                    intent.removeExtra(EXTRA_FOREGROUND)
+                }
             }
             return try {
                 context.startService(intent)
@@ -111,6 +127,23 @@ class UsbUnlockService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppLogger.i(TAG, "UsbUnlockService onStartCommand received")
+
+        // Every startForegroundService() must be answered with startForeground(),
+        // promptly, even for a start that turns out to be a duplicate.
+        if (intent?.getBooleanExtra(EXTRA_FOREGROUND, false) == true &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
+            try {
+                startForeground(
+                    ONGOING_NOTIFICATION_ID,
+                    buildOngoingNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+                )
+            } catch (e: Exception) {
+                // Carry on as an ordinary service rather than not at all.
+                AppLogger.w(TAG, "startForeground(shortService) failed: ${e.message}")
+            }
+        }
 
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -145,7 +178,8 @@ class UsbUnlockService : Service() {
                 // Stop only when no other run is still going: stopping the service
                 // would cancel a plug-in run that is still waiting for the adapter.
                 if (activeRuns.decrementAndGet() == 0) {
-                    AppLogger.i(TAG, "All runs finished: stopSelf")
+                    AppLogger.i(TAG, "All runs finished: stopForeground + stopSelf")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     // Only stops if no newer start arrived in the meantime.
                     stopSelf(latestStartId)
                 }
@@ -365,6 +399,27 @@ class UsbUnlockService : Service() {
             }
             notificationManager.createNotificationChannel(channel)
         }
+    }
+
+    private fun buildOngoingNotification() =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Setting DAC volume…")
+            .setSmallIcon(R.drawable.ic_notification_dac)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+    /**
+     * Android 14+: a shortService that runs past its 3-minute limit must stop,
+     * or Android reports it as not responding. Our job takes well under a
+     * minute, so this is only a safety net.
+     */
+    override fun onTimeout(startId: Int) {
+        AppLogger.w(TAG, "shortService time limit reached; stopping")
+        serviceScope.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {

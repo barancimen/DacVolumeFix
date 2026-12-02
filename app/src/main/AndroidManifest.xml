@@ -4,6 +4,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
@@ -46,9 +47,12 @@
         </activity>
 
 
-        <!-- Ordinary (not foreground) service that sends the USB volume command; see UsbUnlockService.startForDevice -->
+        <!-- Sends the USB volume command. Foreground "shortService" on Android 14+,
+             never "connectedDevice" (deadlocks system_server at plug-in);
+             see UsbUnlockService.startForDevice -->
         <service
             android:name=".service.UsbUnlockService"
+            android:foregroundServiceType="shortService"
             android:exported="false" />
 
     </application>
